@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# elastic-yara-update — refresh Elastic's Linux (and cross-platform Multi_) YARA
+# rules for maldet, installed as ONE merged file.
+# License: GPL-3.0-or-later (this script). The rules themselves are Elastic's,
+# under the Elastic License 2.0; this script downloads them, it doesn't include them.
+#
+# maldet runs YARA once per rule file, so separate files made every scan read
+# each file hundreds of times. Everything goes into one file instead:
+#   live merged file:  /usr/local/maldetect/sigs/custom.yara.d/elastic_linux_all.yar
+#   separate copies:   /var/lib/elastic-yara/split/   (for reference / manual merges)
+# The new set is only installed if every file compiles on its own AND the
+# merged file compiles (no duplicate rule names); otherwise the current rules stay.
+set -uo pipefail
+LMD=/usr/local/maldetect
+DROPIN=$LMD/sigs/custom.yara.d
+MERGED=$DROPIN/elastic_linux_all.yar
+STATE=/var/lib/elastic-yara            # exclude from maldet/ClamAV scans (the rules contain malware strings)
+SPLIT=$STATE/split
+URL="https://codeload.github.com/elastic/protections-artifacts/tar.gz/refs/heads/main"
+log() { echo "elastic-yara: $*"; }
+
+mkdir -p "$STATE" "$DROPIN"; chmod 700 "$STATE"
+work="$(mktemp -d -p "$STATE")"; trap 'rm -rf "$work"' EXIT
+
+log "downloading rules"
+curl -fsSL --max-time 300 --retry 3 -o "$work/repo.tar.gz" "$URL" || { log "download failed — keeping current rules"; exit 1; }
+tar -xzf "$work/repo.tar.gz" -C "$work" --wildcards '*/yara/rules/Linux_*.yar' '*/yara/rules/Multi_*.yar' '*/LICENSE.txt' 2>/dev/null \
+  || tar -xzf "$work/repo.tar.gz" -C "$work" --wildcards '*/yara/rules/Linux_*.yar' '*/yara/rules/Multi_*.yar' \
+  || { log "unexpected archive layout — keeping current rules"; exit 1; }
+
+mkdir -p "$work/ok"
+good=0 bad=0
+while IFS= read -r -d '' f; do
+  name="elastic_$(basename "$f")"
+  if yarac "$f" "$work/test.yarc" >/dev/null 2>"$work/err"; then
+    cp "$f" "$work/ok/$name"; good=$((good+1))
+  else
+    bad=$((bad+1)); log "skipped $(basename "$f"): $(head -c 200 "$work/err")"
+  fi
+done < <(find "$work" \( -path '*/yara/rules/Linux_*.yar' -o -path '*/yara/rules/Multi_*.yar' \) -type f -print0 | sort -z)
+
+(( good > 0 )) || { log "no usable rule files — keeping current rules"; exit 1; }
+
+# merge, then the merged file must compile (no duplicate rule names etc.)
+for f in "$work"/ok/*.yar; do cat "$f"; echo; done > "$work/merged.yar"
+if ! yarac "$work/merged.yar" "$work/all.yarc" >/dev/null 2>"$work/err"; then
+  log "merged file doesn't compile — keeping current rules: $(head -c 300 "$work/err")"; exit 1
+fi
+
+# swap in the new set: one merged file, and no separate Elastic files in the drop-in
+install -m 644 "$work/merged.yar" "$MERGED.new" && mv -f "$MERGED.new" "$MERGED"
+for f in "$DROPIN"/elastic_*.yar "$DROPIN"/Linux_*.yar "$DROPIN"/Multi_*.yar; do
+  [[ -e $f && $f != "$MERGED" ]] && rm -f "$f" && log "removed separate rule file from drop-in: $(basename "$f")"
+done
+
+# keep the separate copies for reference (replaces the old set)
+mkdir -p "$SPLIT"; chmod 700 "$SPLIT"
+rm -f "$SPLIT"/*.yar
+cp "$work"/ok/*.yar "$SPLIT"/
+( cd "$work/ok" && ls ) > "$STATE/files.txt"
+
+find "$work" -name LICENSE.txt -exec cp {} "$STATE/ELASTIC-LICENSE.txt" \; 2>/dev/null
+rules=$(grep -cE '^\s*((private|global)\s+)*rule\s+' "$MERGED")
+date '+%F %T' > "$STATE/last-update"
+log "installed $good files merged into $(basename "$MERGED") ($rules rules), skipped $bad"
